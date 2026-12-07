@@ -9,13 +9,17 @@ import com.hmdp.service.ISeckillVoucherService;
 import com.hmdp.service.IVoucherOrderService;
 import com.hmdp.utils.RedisIdWorker;
 import com.hmdp.utils.UserHolder;
+import lombok.extern.slf4j.Slf4j;
 import org.redisson.api.RLock;
 import org.redisson.api.RedissonClient;
 // import org.springframework.aop.framework.AopContext;
 import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.boot.context.event.ApplicationReadyEvent;
 import org.springframework.context.annotation.Lazy;
+import org.springframework.context.event.EventListener;
 import org.springframework.core.io.ClassPathResource;
 import org.springframework.dao.DuplicateKeyException;
+import org.springframework.data.domain.Range;
 import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -43,6 +47,7 @@ import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
  * @since 2021-12-22
  */
 @Service
+@Slf4j
 public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, VoucherOrder> implements IVoucherOrderService {
 
     @Resource
@@ -67,6 +72,8 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     private static final String STREAM_ORDERS_DLQ_KEY = "stream.orders.dlq";
     // 死信最多保留多少条，防止它自己无限变长
     private static final int DLQ_MAX_SIZE = 1000;
+    // 每次拉取消息 batchSize 条，批量处理
+    private static final int CLAIM_BATCH = 100;
 
     // 创建脚本对象
     private static final DefaultRedisScript<Long> SECKILL_SCRIPT;
@@ -101,8 +108,22 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                 throw new IllegalStateException("消费组创建失败，终止启动", e);
             }
         }
-        // 启动异步处理线程，处理订单
+        // 注意：这里不再启动消费线程。
+        // @PostConstruct 的时机是"这个 bean 初始化完"，不是"容器起完"。
+        // 在这里 submit 会让消费线程在数据源 / 事务管理器就绪之前就跑起来，
+        // 一条本来能成功的消息可能因为"环境没就绪"失败 3 次后被扔进死信。
+        // 启动动作已挪到 onReady()（容器就绪后才执行）。
+    }
+
+    /**
+     * 容器完全就绪后才启动消费线程。
+     * ApplicationReadyEvent 是 Spring Boot 保证"容器已 refresh 完成、所有单例已初始化、内嵌容器已启动"之后才发的事件，
+     * 比 @PostConstruct 更符合"消费者开始干活"的语义。
+     */
+    @EventListener(ApplicationReadyEvent.class)
+    public void onReady() {
         SECKILL_ORDER_EXECUTOR.submit(new VoucherOrderHandler());
+        log.warn("订单消费线程已启动");
     }
 
     // 判断是否只是"组已存在"（BUSYGROUP），而不是真的创建失败
@@ -120,9 +141,11 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
         @Override
         public void run() {
-
             // 开机先查账：把上次进程崩溃时"已投递但未 ACK"的消息补回来
             try {
+                // ① 先把别人名下的孤儿认领回来
+                claimOrphanPending();
+                // ② 再处理现在挂在自己名下的
                 int count = handlePendingList();
                 if (count > 0){
                     log.warn("启动补偿处理了 " + count + " 条 pending 消息");
@@ -158,6 +181,63 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
                     handlePendingList();
                 }
             }
+        }
+
+        /**
+         * 开机接管孤儿 pending：把挂在"别的消费者名下"的消息 XCLAIM 到自己名下。
+         * 不这么做的话，只要消费者名变过（改名 / 多实例 / 换 hostname），
+         * 旧名字下的未 ACK 消息就再也没人处理，XPENDING 里躺着但日志上毫无异常。
+         */
+        private int claimOrphanPending() {
+            // 1、先看全组概览：谁名下挂着多少条
+            // xpending stream.orders g1
+            PendingMessagesSummary summary =
+                    stringRedisTemplate.opsForStream().pending(STREAM_ORDERS_KEY, CONSUMER_GROUP);
+            // 巡检日志放前面：不管有没有孤儿都打，否则"没调用"和"没孤儿"在日志上分不清
+            int total = (summary == null) ? 0 : (int) summary.getTotalPendingMessages();
+            // summary.getPendingMessagesPerConsumer() 是一个 Map<String, Long>，表示每个消费者名下挂了多少条消息
+            log.warn("pending 巡检：总数 " + total + "，分布 "
+                    + (summary == null ? "{}" : summary.getPendingMessagesPerConsumer()));
+            if (total == 0) {
+                return 0;
+            }
+
+            // 2、逐个"不是自己"的消费者，分批把它名下的消息抢过来
+            int claimed = 0;    // 记录抢到的消息数量
+            for (String other : summary.getPendingMessagesPerConsumer().keySet()) {    // 遍历每个消费者名
+                if (CONSUMER_NAME.equals(other)) {
+                    continue;
+                }
+                while (true) {
+                    // 2.1 只捞这个消费者名下的明细（最多 CLAIM_BATCH 条）
+                    // xpending stream.orders g1 - + 100 other
+                    PendingMessages page = stringRedisTemplate.opsForStream().pending(
+                            STREAM_ORDERS_KEY,
+                            Consumer.from(CONSUMER_GROUP, other),
+                            Range.unbounded(),  // 从头到尾，范围全开
+                            CLAIM_BATCH);       // 每次最多捞 CLAIM_BATCH 条
+                    if (page == null || page.isEmpty()) {
+                        break;
+                    }
+                    RecordId[] ids = page.stream()
+                            .map(PendingMessage::getId)
+                            .toArray(RecordId[]::new);
+
+                    // 2.2 抢消息：XCLAIM stream.orders g1 c1 0 id1 id2 ...
+                    // minIdleTime 给 ZERO：不管空闲多久都抢（取舍见最后一段）
+                    Long n = stringRedisTemplate.execute((RedisCallback<Long>) c ->
+                            (long) c.xClaim(STREAM_ORDERS_KEY.getBytes(StandardCharsets.UTF_8),
+                                    CONSUMER_GROUP, CONSUMER_NAME, Duration.ZERO, ids).size());
+
+                    // 抢到的消息数量
+                    claimed += (n == null ? 0 : n.intValue());
+                    if (n == null || n == 0) {
+                        break;   // 抢不动就退出，别死循环
+                    }
+                }
+            }
+            log.warn("接管孤儿 pending " + claimed + " 条");
+            return claimed;
         }
 
         /**
