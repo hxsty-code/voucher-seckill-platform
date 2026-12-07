@@ -15,6 +15,7 @@ import org.redisson.api.RedissonClient;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.context.annotation.Lazy;
 import org.springframework.core.io.ClassPathResource;
+import org.springframework.dao.DuplicateKeyException;
 import org.springframework.data.redis.connection.stream.*;
 import org.springframework.data.redis.core.RedisCallback;
 import org.springframework.data.redis.core.StringRedisTemplate;
@@ -29,6 +30,9 @@ import java.time.Duration;
 import java.util.*;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+
+import static com.hmdp.utils.RedisConstants.SECKILL_ORDER_KEY;
+import static com.hmdp.utils.RedisConstants.SECKILL_STOCK_KEY;
 
 /**
  * <p>
@@ -254,16 +258,17 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
 
     // 处理订单（一人一单，通过Redisson实现分布式锁）
     private void handleVoucherOrder(VoucherOrder voucherOrder) {
-        // 加锁保证一人一单
+        // 加锁保证一人一单：粒度必须是"这个用户买这张券"，不能只是"这个用户"
+        // 否则同一用户抢 A 券再抢 B 券会互相排队，失败的那条还会被当成异常丢进重试/死信
         Long userId = voucherOrder.getUserId();
+        Long voucherId = voucherOrder.getVoucherId();
         // 创建锁对象
-        RLock lock = redissonClient.getLock("lock:order:" + userId);
+        RLock lock = redissonClient.getLock("lock:order:" + userId + ":" + voucherId);
         // 尝试获取锁
         boolean isLock = lock.tryLock();
         // 判断是否获取成功
         if (!isLock) {
-            log.error("不允许重复下单！");
-            return;
+            throw new IllegalStateException("获取锁失败，稍后重试: userId=" + userId);
         }
         try {
             //注意：由于是spring的事务是放在threadLocal中，此时的是多线程，事务会失效
@@ -357,25 +362,72 @@ public class VoucherOrderServiceImpl extends ServiceImpl<VoucherOrderMapper, Vou
     @Transactional
     public void createVoucherOrder(VoucherOrder voucherOrder) {
         Long userId = voucherOrder.getUserId();
-        // 一人一单：查询订单
-        int count = query().eq("user_id", userId).eq("voucher_id", voucherOrder.getVoucherId()).count();
-        // 判断是否已存在
-        if (count > 0) {
-            log.error("用户已经购买过一次！");
+        Long voucherId = voucherOrder.getVoucherId();
+        // 一人一单：查询订单（依赖一人一单约束，最多一条）
+        VoucherOrder exist = query()
+                .eq("user_id", userId)
+                .eq("voucher_id", voucherId)
+                .one();
+
+        if (exist != null) {
+            handleDuplicateOrder(exist, voucherOrder);
             return;
         }
 
         // 扣减库存（乐观锁解决超卖）
         boolean success = seckillVoucherService.update()
                 .setSql("stock = stock - 1")
-                .eq("voucher_id", voucherOrder.getVoucherId()).gt("stock", 0)
+                .eq("voucher_id", voucherId).gt("stock", 0)
                 .update();
         if (!success) {
-            log.error("库存不足！");
-            return;
+            // Redis 与 DB 库存不同步：先回补，再抛异常让消息进入重试/死信链，留下现场
+            log.error("数据库库存不足，回补 Redis 预扣：voucherId=" + voucherId + "，userId=" + userId);
+            rollbackSeckill(voucherId, userId);
+            throw new IllegalStateException("数据库库存不足，voucherId=" + voucherId);
         }
 
-        // 创建订单
-        save(voucherOrder);
+        // 创建订单：数据库唯一索引 uk_user_voucher 是"一人一单"的最后一道兜底
+        try {
+            save(voucherOrder);
+        } catch (DuplicateKeyException e) {
+            // 查重和插入之间被别人抢先插了一条（并发/重投）才会走到这里
+            // ① 先把本事务刚扣掉的库存补回来，否则会变成"库存少卖、订单没有"
+            seckillVoucherService.update()
+                    .setSql("stock = stock + 1")
+                    .eq("voucher_id", voucherId)
+                    .update();
+            // ② 再按"是不是同一条消息"决定要不要退 Redis 预扣
+            handleDuplicateOrder(
+                    query().eq("user_id", userId).eq("voucher_id", voucherId).one(),
+                    voucherOrder);
+        }
+    }
+
+    /**
+     * 订单已经存在时的收尾分支：
+     * 同一条消息重复投递（上次其实成功了，只是 ACK 丢了）→ 幂等跳过，绝不回补库存；
+     * DB 里是更早的历史订单 → 本次 Redis 预扣是白扣的，必须回补
+     */
+    private void handleDuplicateOrder(VoucherOrder exist, VoucherOrder current) {
+        Long userId = current.getUserId();
+        Long voucherId = current.getVoucherId();
+        if (exist != null && exist.getId().equals(current.getId())) {
+            log.warn("订单 " + current.getId() + " 重复消费，幂等跳过");
+            return;
+        }
+        log.error("用户 " + userId + " 已购买过优惠券 " + voucherId + "，回补 Redis 预扣");
+        rollbackSeckill(voucherId, userId);
+    }
+
+    /**
+     * 回补 Redis 的预扣（幂等）：以 SREM 是否真正删除为门闩，
+     * 只有删掉了才 INCRBY，避免消息重投时把库存加多次
+     */
+    private void rollbackSeckill(Long voucherId, Long userId) {
+        Long removed = stringRedisTemplate.opsForSet()
+                .remove(SECKILL_ORDER_KEY + voucherId, userId.toString());
+        if (removed != null && removed > 0) {
+            stringRedisTemplate.opsForValue().increment(SECKILL_STOCK_KEY + voucherId, 1);
+        }
     }
 }
