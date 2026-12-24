@@ -31,3 +31,11 @@ build/
 
 ### VS Code ###
 .vscode/
+
+### 本地压测产物 ###
+/bench-users.csv
+
+### 本地工具产物 ###
+.codex-finalizer/
+.dsh-acl-recovery/
+output/
